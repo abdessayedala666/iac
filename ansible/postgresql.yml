@@ -1,0 +1,5 @@
+- name: Deploy PostgreSQL on the dedicated VM
+  hosts: dbservers
+  become: true
+  roles:
+    - postgresql

@@ -1,0 +1,102 @@
+services:
+
+  # Front-end services 
+
+  vote:
+    build: ./vote
+    image: ${REGISTRY:-voting}/vote:latest
+    deploy:
+      replicas: 3            # nginx load-balances between these 3
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - front-tier
+      - back-tier
+
+  result:
+    build: ./result
+    image: ${REGISTRY:-voting}/result:latest
+    ports:
+      - "4000:4000"          # results page: http://localhost:4000
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - front-tier
+      - back-tier
+
+  nginx:
+    build: ./nginx
+    image: ${REGISTRY:-voting}/nginx:latest
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8000:8000"          # voting page: http://localhost:8000
+    depends_on:
+      vote:
+        condition: service_healthy
+    networks:
+      - front-tier
+
+  seed:
+    build: ./seed-data
+    image: ${REGISTRY:-voting}/seed-data:latest
+    depends_on:
+      - nginx
+    restart: "no"            # runs once, sends 3000 votes, then exits
+    networks:
+      - front-tier
+
+  # ---------- Back-end services ----------
+
+  worker:
+    build: ./worker
+    image: ${REGISTRY:-voting}/worker:latest
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    networks:
+      - back-tier
+
+  redis:
+    image: redis:alpine
+    volumes:
+      - ./healthchecks:/healthchecks
+    healthcheck:
+      test: ["CMD", "sh", "/healthchecks/redis.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - back-tier
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres   # must match the hardcoded password in worker & result
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./healthchecks:/healthchecks
+    healthcheck:
+      test: ["CMD", "bash", "/healthchecks/postgres.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - back-tier
+
+volumes:
+  db-data:
+
+networks:
+  front-tier:
+  back-tier:

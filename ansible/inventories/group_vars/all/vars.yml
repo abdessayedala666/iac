@@ -1,0 +1,3 @@
+db_name: voting_db
+db_user: db_user
+db_password: postgres

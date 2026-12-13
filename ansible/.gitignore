@@ -1,0 +1,4 @@
+# Database dumps contain the app's data: keep them out of git
+backups/
+# Windows download markers
+*:Zone.Identifier

@@ -1,0 +1,278 @@
+===============================================================================
+ VOTING APP - DEMO COMMANDS
+ Docker  ->  Kubernetes (GKE)  ->  Hybrid (Kubernetes + PostgreSQL VM with Ansible)
+===============================================================================
+
+Run everything from the root of the repo, unless a step says "cd ansible".
+
+TIP: creating the GKE cluster takes ~5-7 min and the first worker build a few
+minutes. If time is short, do step 2.1 (cluster) before the demo starts.
+
+
+-------------------------------------------------------------------------------
+ 0. VARIABLES (run once in the terminal)
+-------------------------------------------------------------------------------
+
+cd ~/projects/project
+
+export PROJECT_ID=$(gcloud config get-value project)
+export REGION=europe-west9          # Paris
+export ZONE=europe-west9-a
+export CLUSTER=voting-cluster
+export REGISTRY=$REGION-docker.pkg.dev/$PROJECT_ID/voting-image
+
+# IMPORTANT for part 1: Docker Compose must NOT see REGISTRY
+# (part 1 is run with "env -u REGISTRY", see below)
+
+
+===============================================================================
+ PART 1 - DOCKER COMPOSE
+===============================================================================
+
+# Build the 5 images and start the 7 services (redis, db, vote x3, worker,
+# result, nginx, seed)
+env -u REGISTRY docker compose up --build -d
+
+# Show: redis, db, vote x3 "healthy" / seed "Exited (0)" when done
+docker compose ps -a
+
+# Open in the browser:
+#   vote    -> http://localhost:8000   (refresh: "container ID" changes = nginx LB)
+#   result  -> http://localhost:4000   (~67% Cats / 33% Dogs after ~5 min)
+
+# Seed: 3 x 1000 requests sent through nginx
+docker compose logs seed | grep "Complete requests"
+
+# Worker moving votes Redis -> Postgres
+docker compose logs --tail=5 worker
+
+# Votes stored in Postgres
+docker compose exec db psql -U postgres -c "SELECT vote, COUNT(*) FROM votes GROUP BY vote;"
+
+# Networks: nginx (front-tier) can NOT reach redis (back-tier)
+docker compose exec nginx ping -c1 redis          # fails = isolation OK
+
+# Re-run the seed (adds 3000 more votes)
+docker compose run --rm seed
+
+# Stop everything (-v also deletes the db-data volume = votes)
+docker compose down -v
+
+
+===============================================================================
+ PART 2 - KUBERNETES (GKE)
+===============================================================================
+
+-------------------------------------------------------------------------------
+ 2.1 Create the cluster and connect kubectl     (skip if it already exists)
+-------------------------------------------------------------------------------
+
+gcloud services enable container.googleapis.com artifactregistry.googleapis.com
+
+gcloud container clusters create $CLUSTER \
+  --zone $ZONE --num-nodes 1 --machine-type e2-standard-2
+
+# Writes the cluster address + login method into ~/.kube/config
+gcloud container clusters get-credentials $CLUSTER --zone $ZONE
+
+kubectl config current-context        # ..._europe-west9-a_voting-cluster
+kubectl get nodes                     # 1 worker node, Ready (control plane is managed by Google)
+
+-------------------------------------------------------------------------------
+ 2.2 Registry, permission for the nodes, push the images
+-------------------------------------------------------------------------------
+
+# Docker repository in Paris                    (skip if it already exists)
+gcloud artifacts repositories create voting-image \
+  --repository-format=docker --location=$REGION
+
+# Let Docker log in to the registry through gcloud
+gcloud auth configure-docker $REGION-docker.pkg.dev
+
+# Let the cluster nodes PULL the images (otherwise: ImagePullBackOff / 403)
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+gcloud artifacts repositories add-iam-policy-binding voting-image \
+  --location=$REGION \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/artifactregistry.reader"
+
+# Build + push (image names = ${REGISTRY}/<service>:latest, see docker-compose.yml)
+docker compose build
+docker compose push
+
+gcloud artifacts docker images list $REGISTRY --include-tags
+
+-------------------------------------------------------------------------------
+ 2.3 Deploy the app
+-------------------------------------------------------------------------------
+
+kubectl apply -f k8s-only/
+kubectl get pods -w                   # wait: all Running (Ctrl+C)
+kubectl get svc                       # wait: EXTERNAL-IP of vote and result
+
+# Open:  http://<EXTERNAL-IP of vote>   and   http://<EXTERNAL-IP of result>
+
+# Seed = Job, not restarted
+kubectl apply -f k8s-only/seed/
+kubectl get jobs -w                   # COMPLETIONS 1/1
+kubectl logs job/seed | grep "Complete requests"
+
+# Votes in the db pod
+kubectl exec deploy/db -- psql -U postgres -c "SELECT vote, COUNT(*) FROM votes GROUP BY vote;"
+
+# Liveness probes (httpGet for vote/result, exec scripts for redis/db)
+kubectl describe pod -l app=redis | grep Liveness
+kubectl describe pod -l app=db    | grep Liveness
+kubectl describe pod -l app=vote  | grep Liveness
+
+# Persistence: delete the db pod -> recreated with the same votes (PVC)
+kubectl delete pod -l app=db
+kubectl get pods -w
+kubectl exec deploy/db -- psql -U postgres -c "SELECT COUNT(*) FROM votes;"
+
+
+===============================================================================
+ PART 3 - HYBRID: PostgreSQL on a dedicated VM, configured by Ansible
+ (starting point: the app from part 2 is running)
+===============================================================================
+
+-------------------------------------------------------------------------------
+ 3.1 Ansible on this machine (once)
+-------------------------------------------------------------------------------
+
+sudo apt update && sudo apt install -y ansible
+ansible-galaxy collection install -r ansible/requirements.yml
+
+-------------------------------------------------------------------------------
+ 3.2 Create the VM + firewall                    (skip if they already exist)
+-------------------------------------------------------------------------------
+
+# Bare Debian 12 VM, user "ansible" with my SSH key
+gcloud compute instances create db-1 \
+  --zone $ZONE --machine-type e2-small \
+  --image-family debian-12 --image-project debian-cloud \
+  --tags postgres \
+  --metadata ssh-keys="ansible:$(cat ~/.ssh/id_ed25519.pub)"
+
+# Port 5432 open ONLY to the GKE pods and to my IP
+POD_RANGE=$(gcloud container clusters describe $CLUSTER --zone $ZONE --format="value(clusterIpv4Cidr)")
+gcloud compute firewall-rules create allow-postgres \
+  --network default --allow tcp:5432 \
+  --source-ranges "$POD_RANGE,$(curl -s ifconfig.me)/32" \
+  --target-tags postgres
+
+# VM IPs -> put them in the inventory (external) and in k8s-hybrid/db.yaml (internal)
+DB_EXT=$(gcloud compute instances describe db-1 --zone $ZONE --format="value(networkInterfaces[0].accessConfigs[0].natIP)")
+DB_INT=$(gcloud compute instances describe db-1 --zone $ZONE --format="value(networkInterfaces[0].networkIP)")
+echo "external=$DB_EXT  internal=$DB_INT"
+
+sed -i "s/ansible_host=.*/ansible_host=$DB_EXT/" ansible/inventories/hosts.ini
+sed -i -E "s/(- \")[0-9.]+(\")/\1$DB_INT\2/" k8s-hybrid/db.yaml
+grep ansible_host ansible/inventories/hosts.ini
+grep -A1 addresses k8s-hybrid/db.yaml
+
+-------------------------------------------------------------------------------
+ 3.3 Run the Ansible role
+-------------------------------------------------------------------------------
+
+cd ansible
+
+ansible dbservers -m ping                       # "pong" = SSH OK
+
+ansible-playbook postgresql.yml                 # 1st run: tasks "changed"
+ansible-playbook postgresql.yml                 # 2nd run: changed=0 = idempotent
+
+# Database reachable + db_user can log in (password: postgres)
+docker run --rm postgres:15 pg_isready --host=$DB_EXT
+docker run --rm -it postgres:15 psql -U db_user -h $DB_EXT voting_db -c "SELECT current_user, current_database();"
+
+# Tuning (part 4)
+ansible dbservers -b -a "sysctl vm.vfs_cache_pressure"                          # 90
+ansible dbservers -b --become-user postgres -a "psql -tAc 'SHOW shared_buffers'" # ~25% of RAM
+ansible dbservers -m setup -a "filter=ansible_memtotal_mb"                       # the fact used
+
+cd ..
+
+-------------------------------------------------------------------------------
+ 3.4 Images for the hybrid setup (code reads DB_USER / DB_PASSWORD / DB_NAME)
+-------------------------------------------------------------------------------
+
+# Separate tag "hybrid": the :latest images used by k8s-only/ stay untouched
+docker build -t $REGISTRY/result:hybrid ./result && docker push $REGISTRY/result:hybrid
+docker build -t $REGISTRY/worker:hybrid ./worker && docker push $REGISTRY/worker:hybrid
+
+-------------------------------------------------------------------------------
+ 3.5 Switch Kubernetes to the VM
+-------------------------------------------------------------------------------
+
+# Delete the in-cluster database (keep its Service: k8s-hybrid/ updates it)
+kubectl delete deployment db
+kubectl delete pvc db-data
+
+# Service db without selector + EndpointSlice (VM IP) + Secret
+# + new versions of result/worker (:hybrid image + env variables)
+kubectl apply -f k8s-hybrid/
+kubectl get pods -w
+
+# Show the switch
+kubectl get svc db -o jsonpath='{.spec.selector}{"\n"}'          # empty = no selector
+kubectl get endpointslices -l kubernetes.io/service-name=db      # -> VM internal IP
+kubectl get deploy result worker -o wide                         # images :hybrid
+
+# Send votes again
+kubectl delete job seed
+kubectl apply -f k8s-only/seed/
+kubectl logs --tail=3 deploy/worker                              # "Processing vote ..."
+
+# The votes are now stored ON THE VM
+cd ansible
+ansible dbservers -b --become-user postgres \
+  -a "psql -d voting_db -c 'SELECT vote, COUNT(*) FROM votes GROUP BY vote;'"
+
+-------------------------------------------------------------------------------
+ 3.6 Backup (part 3 of the Ansible project)
+-------------------------------------------------------------------------------
+
+# What backup.yml does (no role, simple playbook):
+#   1. pg_dump of voting_db on the VM      -> /tmp/voting_db.sql   (as user postgres)
+#   2. fetch: copy the dump to my machine  -> ansible/backups/voting_db-<date>.sql
+#   3. delete the dump from the VM
+
+# (still in the ansible/ folder)
+ansible-playbook backup.yml
+
+# The dump is on my machine
+ls -l backups/
+DUMP=$(ls -t backups/*.sql | head -1)
+grep -n -E "CREATE TABLE|COPY public.votes" $DUMP            # table definition + data
+awk '/^COPY public.votes/{f=1;next} /^\\\./{f=0} f' $DUMP | wc -l   # number of votes saved
+
+# The dump was removed from the VM
+ansible dbservers -b -a "ls -l /tmp/voting_db.sql"           # "No such file" = cleaned
+
+# Restore test: simulate a crash, then restore from the backup
+#   1. lose the data
+ansible dbservers -b --become-user postgres -a "psql -d voting_db -c 'DROP TABLE votes;'"
+#      -> result page shows nothing / worker logs errors
+#   2. restore the dump into voting_db (password: postgres)
+docker run --rm -i -e PGPASSWORD=postgres postgres:15 \
+  psql -U db_user -h $DB_EXT voting_db < $DUMP
+#      expected: "CREATE TABLE", "COPY <n>"
+#      (a WARNING 'no privileges were granted for "public"' is normal)
+#   3. votes are back
+ansible dbservers -b --become-user postgres \
+  -a "psql -d voting_db -c 'SELECT vote, COUNT(*) FROM votes GROUP BY vote;'"
+kubectl rollout restart deploy/worker deploy/result          # reconnect to the restored table
+
+cd ..
+
+
+===============================================================================
+ CLEAN UP (after the demo - saves GCP credits)
+===============================================================================
+
+kubectl delete -f k8s-only/seed/ -f k8s-hybrid/ -f k8s-only/ --ignore-not-found
+gcloud compute instances delete db-1 --zone $ZONE
+gcloud compute firewall-rules delete allow-postgres
+gcloud container clusters delete $CLUSTER --zone $ZONE
+# optional: gcloud artifacts repositories delete voting-image --location=$REGION

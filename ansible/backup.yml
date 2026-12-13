@@ -1,0 +1,23 @@
+- name: Back up the database to this machine
+  hosts: dbservers
+  become: true
+  become_user: postgres
+  vars:
+    dump_file: "/tmp/{{ db_name }}.sql"
+  tasks:
+    - name: Dump the database on the VM
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        state: dump
+        target: "{{ dump_file }}"
+
+    - name: Copy the dump to this machine (ansible/backups/)
+      ansible.builtin.fetch:
+        src: "{{ dump_file }}"
+        dest: "{{ playbook_dir }}/backups/{{ db_name }}-{{ ansible_facts['date_time']['iso8601_basic_short'] }}.sql"
+        flat: true
+
+    - name: Remove the dump from the VM
+      ansible.builtin.file:
+        path: "{{ dump_file }}"
+        state: absent

@@ -1,0 +1,3 @@
+collections:
+  - name: community.postgresql   # postgresql_db, postgresql_user, postgresql_privs, ...
+  - name: ansible.posix          # sysctl

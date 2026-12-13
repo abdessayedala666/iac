@@ -1,0 +1,82 @@
+# ---------- Installation (as root) ----------
+
+- name: Install PostgreSQL and psycopg2 (needed by the postgresql modules)
+  ansible.builtin.apt:
+    name:
+      - postgresql
+      - python3-psycopg2
+    state: present
+    update_cache: true
+
+- name: Start PostgreSQL and enable it at boot
+  ansible.builtin.service:
+    name: postgresql.service
+    state: started
+    enabled: true
+
+# ---------- Database configuration (as the postgres user) ----------
+
+- name: Configure the database
+  become_user: postgres
+  block:
+    - name: Create the database
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+
+    - name: Create the user
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+
+    - name: Grant all privileges on the database
+      community.postgresql.postgresql_privs:
+        login_db: "{{ db_name }}"
+        roles: "{{ db_user }}"
+        type: database
+        privs: all
+
+    - name: Grant all privileges on the public schema (to create tables)
+      community.postgresql.postgresql_privs:
+        login_db: "{{ db_name }}"
+        roles: "{{ db_user }}"
+        type: schema
+        objs: public
+        privs: all
+
+    - name: Find the path of pg_hba.conf (depends on the PostgreSQL version)
+      community.postgresql.postgresql_query:
+        query: SHOW hba_file
+      register: hba
+      changed_when: false
+
+    - name: Allow the user to connect from the network
+      community.postgresql.postgresql_pg_hba:
+        dest: "{{ hba.query_result[0].hba_file }}"
+        contype: host
+        databases: "{{ db_name }}"
+        users: "{{ db_user }}"
+        address: all
+        method: md5
+      notify: Restart PostgreSQL
+
+    - name: Listen on all interfaces
+      community.postgresql.postgresql_alter_system:
+        param: listen_addresses
+        value: "0.0.0.0"
+      notify: Restart PostgreSQL
+
+    # Tuning: 25% of the RAM, or 15% if the VM has less than 1 GB (fact: ansible_facts['memtotal_mb'])
+    - name: Set shared_buffers from the VM's memory
+      community.postgresql.postgresql_alter_system:
+        param: shared_buffers
+        value: "{{ (ansible_facts['memtotal_mb'] * (0.15 if ansible_facts['memtotal_mb'] < 1024 else 0.25)) | int }}MB"
+      notify: Restart PostgreSQL
+
+# ---------- System tuning (as root) ----------
+
+- name: Set vm.vfs_cache_pressure to 90 (applied now and kept after reboot)
+  ansible.posix.sysctl:
+    name: vm.vfs_cache_pressure
+    value: "90"
+    sysctl_set: true
+    state: present

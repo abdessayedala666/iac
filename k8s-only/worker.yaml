@@ -1,0 +1,20 @@
+# No Service: the worker only connects out to redis and db
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels:
+    app: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+        - name: worker
+          image: europe-west9-docker.pkg.dev/project-53a59895-0ed0-4188-8c2/voting-image/worker:latest
