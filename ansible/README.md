@@ -31,11 +31,11 @@ ansible/
 k8s-hybrid/                              # at the root of the repo: ONLY what changes vs k8s-only/
 ├── db.yaml                              # Service without selector + EndpointSlice (VM IP)
 ├── db-secret.yaml                       # database password (Secret)
-└── result.yaml, worker.yaml             # images :hybrid + DB_USER / DB_NAME / DB_PASSWORD env variables
+└── result.yaml, worker.yaml             # + DB_USER / DB_NAME / DB_PASSWORD env variables
 ```
 
 The hybrid setup = `k8s-only/` (vote, redis, healthchecks ConfigMap, seed) **+** `k8s-hybrid/` (replaces db, result and worker).
-`k8s-only/` is unchanged and keeps using the `latest` images; the hybrid setup uses the `result:hybrid` and `worker:hybrid` images.
+Both setups use the same `latest` images: only the environment variables differ.
 
 ### What the `postgresql` role does
 
@@ -125,14 +125,14 @@ docker run --rm -it postgres:15 psql -U db_user -h <EXTERNAL_IP> -p 5432 voting_
 # password: postgres
 ```
 
-## 5. Build and push the hybrid result and worker images
+## 5. Build and push the result and worker images
 
-Their code changed (credentials read from env variables). They get their own tag, `hybrid`, so the `latest` images used by `k8s-only/` stay untouched. From the **root of the repository**:
+Their code reads the database credentials from environment variables. Skip this step if the `latest` images were already pushed with this code. From the **root of the repository**:
 
 ```bash
 export REGISTRY=europe-west9-docker.pkg.dev/project-53a59895-0ed0-4188-8c2/voting-image
-docker build -t $REGISTRY/result:hybrid ./result && docker push $REGISTRY/result:hybrid
-docker build -t $REGISTRY/worker:hybrid ./worker && docker push $REGISTRY/worker:hybrid
+docker compose build result worker
+docker compose push result worker
 ```
 
 ## 6. Connect Kubernetes to the VM
@@ -151,7 +151,7 @@ kubectl delete pvc db-data
 
 ```bash
 kubectl apply -f k8s-hybrid/
-kubectl get pods -w                # result and worker restart with the :hybrid image and env
+kubectl get pods -w                # result and worker restart with the env variables
 ```
 
    On an empty cluster, apply the unchanged parts first:

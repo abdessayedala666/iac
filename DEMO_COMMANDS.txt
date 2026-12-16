@@ -194,12 +194,11 @@ ansible dbservers -m setup -a "filter=ansible_memtotal_mb"                      
 cd ..
 
 -------------------------------------------------------------------------------
- 3.4 Images for the hybrid setup (code reads DB_USER / DB_PASSWORD / DB_NAME)
+ 3.4 Images: nothing to build
 -------------------------------------------------------------------------------
 
-# Separate tag "hybrid": the :latest images used by k8s-only/ stay untouched
-docker build -t $REGISTRY/result:hybrid ./result && docker push $REGISTRY/result:hybrid
-docker build -t $REGISTRY/worker:hybrid ./worker && docker push $REGISTRY/worker:hybrid
+# Same :latest images as part 2. The code reads DB_USER / DB_PASSWORD / DB_NAME:
+# k8s-only/ does not set them (defaults), k8s-hybrid/ sets them.
 
 -------------------------------------------------------------------------------
  3.5 Switch Kubernetes to the VM
@@ -210,14 +209,14 @@ kubectl delete deployment db
 kubectl delete pvc db-data
 
 # Service db without selector + EndpointSlice (VM IP) + Secret
-# + new versions of result/worker (:hybrid image + env variables)
+# + result/worker with the DB_* env variables (same images)
 kubectl apply -f k8s-hybrid/
 kubectl get pods -w
 
 # Show the switch
 kubectl get svc db -o jsonpath='{.spec.selector}{"\n"}'          # empty = no selector
 kubectl get endpointslices -l kubernetes.io/service-name=db      # -> VM internal IP
-kubectl get deploy result worker -o wide                         # images :hybrid
+kubectl set env deploy/result deploy/worker --list                # DB_USER, DB_NAME, DB_PASSWORD (from the Secret)
 
 # Send votes again
 kubectl delete job seed

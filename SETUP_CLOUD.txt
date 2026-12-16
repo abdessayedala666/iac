@@ -1,0 +1,136 @@
+===============================================================================
+ CLOUD SETUP:  A) registry   B) Kubernetes   C) Ansible (hybrid)
+ Run everything from the root of the repo, in this order.
+===============================================================================
+
+-------------------------------------------------------------------------------
+ 0. VARIABLES  (again in EVERY new terminal)
+-------------------------------------------------------------------------------
+
+cd ~/projects/project
+export PROJECT_ID=$(gcloud config get-value project)
+export REGION=europe-west9
+export ZONE=europe-west9-a
+export CLUSTER=voting-cluster
+export REGISTRY=$REGION-docker.pkg.dev/$PROJECT_ID/voting-image
+echo $REGISTRY          # must contain the project id, no "//"
+
+
+===============================================================================
+ A. REGISTRY
+===============================================================================
+
+# 1. Create it ("already exists" = fine, continue)
+gcloud artifacts repositories create voting-image \
+  --repository-format=docker --location=$REGION
+
+# 2. Docker logs in through gcloud (once per machine)
+gcloud auth configure-docker $REGION-docker.pkg.dev
+
+# 3. Let the cluster nodes pull the images (otherwise ImagePullBackOff / 403)
+#    Redo this every time the registry is deleted and created again
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+gcloud artifacts repositories add-iam-policy-binding voting-image \
+  --location=$REGION \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/artifactregistry.reader"
+
+# 4. Build and push the images (tag: latest)
+docker compose build
+docker compose push
+
+# Check: 5 images "latest"
+gcloud artifacts docker images list $REGISTRY --include-tags
+
+
+===============================================================================
+ B. KUBERNETES
+===============================================================================
+
+# 1. Create the cluster, ~5-7 min (skip if it already exists)
+gcloud container clusters create $CLUSTER \
+  --zone $ZONE --num-nodes 1 --machine-type e2-standard-2
+
+# 2. Connect kubectl to it
+gcloud container clusters get-credentials $CLUSTER --zone $ZONE
+kubectl get nodes                     # 1 node, Ready
+
+# 3. Deploy the app
+kubectl apply -f k8s-only/
+kubectl get pods -w                   # all Running, then Ctrl+C
+kubectl get svc                       # EXTERNAL-IP of vote and result
+
+# 4. Send the votes
+kubectl apply -f k8s-only/seed/
+kubectl get jobs                      # 1/1 when finished
+
+# Remove ONLY the app, keep the cluster (to deploy it again live in the demo)
+#   kubectl delete -f k8s-only/seed/ -f k8s-only/ --ignore-not-found
+
+
+===============================================================================
+ C. ANSIBLE (hybrid: PostgreSQL on a VM)
+ Starting point: the app of part B is running
+===============================================================================
+
+# 1. Install Ansible (once per machine)
+sudo apt update && sudo apt install -y ansible
+ansible-galaxy collection install -r ansible/requirements.yml
+
+# 2. Create the VM
+gcloud compute instances create db-1 \
+  --zone $ZONE --machine-type e2-small \
+  --image-family debian-12 --image-project debian-cloud \
+  --tags postgres \
+  --metadata ssh-keys="ansible:$(cat ~/.ssh/id_ed25519.pub)"
+
+# 3. Open port 5432 only to the pods and to my IP
+POD_RANGE=$(gcloud container clusters describe $CLUSTER --zone $ZONE --format="value(clusterIpv4Cidr)")
+gcloud compute firewall-rules create allow-postgres \
+  --network default --allow tcp:5432 \
+  --source-ranges "$POD_RANGE,$(curl -4 -s ifconfig.me)/32" \
+  --target-tags postgres
+
+# 4. Write the IPs of the new VM into the files (they change with every new VM)
+DB_EXT=$(gcloud compute instances describe db-1 --zone $ZONE --format="value(networkInterfaces[0].accessConfigs[0].natIP)")
+DB_INT=$(gcloud compute instances describe db-1 --zone $ZONE --format="value(networkInterfaces[0].networkIP)")
+sed -i "s/ansible_host=.*/ansible_host=$DB_EXT/" ansible/inventories/hosts.ini
+sed -i -E "s/(- \")[0-9.]+(\")/\1$DB_INT\2/" k8s-hybrid/db.yaml
+echo "external=$DB_EXT internal=$DB_INT"
+
+# 5. Configure PostgreSQL (wait ~30 s after creating the VM)
+cd ansible
+ansible dbservers -m ping             # "pong"
+ansible-playbook postgresql.yml
+cd ..
+
+# 6. Switch Kubernetes to the VM
+kubectl delete deployment db
+kubectl delete pvc db-data            # deletes the votes stored in the cluster
+kubectl apply -f k8s-hybrid/
+kubectl get pods -w                   # new result and worker Running, then Ctrl+C
+
+# 7. Send votes again, then count them on the VM
+kubectl delete job seed --ignore-not-found
+kubectl apply -f k8s-only/seed/
+cd ansible
+ansible dbservers -b --become-user postgres \
+  -a "psql -d voting_db -c 'SELECT vote, COUNT(*) FROM votes GROUP BY vote;'"
+
+# 8. Backup to ansible/backups/
+ansible-playbook backup.yml
+cd ..
+
+
+===============================================================================
+ DELETE EVERYTHING (after the demo, stops the costs)
+===============================================================================
+
+# App first, so that Google removes the 2 load balancers
+kubectl delete -f k8s-only/seed/ -f k8s-hybrid/ -f k8s-only/ --ignore-not-found
+gcloud compute forwarding-rules list            # wait until this is empty
+
+gcloud container clusters delete $CLUSTER --zone $ZONE
+gcloud compute instances delete db-1 --zone $ZONE
+gcloud compute firewall-rules delete allow-postgres
+gcloud artifacts repositories delete voting-image --location=$REGION

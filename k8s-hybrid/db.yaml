@@ -24,4 +24,4 @@ ports:
   - port: 5432
 endpoints:
   - addresses:
-      - "10.200.0.9"   # internal IP of the VM db-1 (gcloud compute instances list)
+      - "10.200.0.12"   # internal IP of the VM db-1 (gcloud compute instances list)

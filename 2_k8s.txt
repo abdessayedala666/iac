@@ -1,0 +1,31 @@
+# variables (again in every new terminal)
+cd ~/projects/project
+export PROJECT_ID=$(gcloud config get-value project)
+export REGION=europe-west9
+export ZONE=europe-west9-a
+export CLUSTER=voting-cluster
+export REGISTRY=$REGION-docker.pkg.dev/$PROJECT_ID/voting-image
+
+# create the cluster (~5-7 min) and connect kubectl
+gcloud container clusters create $CLUSTER --zone $ZONE --num-nodes 1 --machine-type e2-standard-2
+gcloud container clusters get-credentials $CLUSTER --zone $ZONE
+kubectl get nodes
+
+# deploy the app (Ctrl+C to leave -w)
+kubectl apply -f k8s-only/
+kubectl get pods -w
+kubectl get svc
+
+# send the votes
+kubectl delete job seed --ignore-not-found
+kubectl apply -f k8s-only/seed/
+kubectl get jobs
+
+# count the votes
+kubectl exec deploy/db -- psql -U postgres -c "SELECT vote, COUNT(*) FROM votes GROUP BY vote;"
+
+# delete only the app
+# kubectl delete -f k8s-only/seed/ -f k8s-only/ --ignore-not-found
+
+# delete the cluster (after the demo, delete the app first)
+# gcloud container clusters delete $CLUSTER --zone $ZONE

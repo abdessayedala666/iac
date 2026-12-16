@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: result
-          image: europe-west9-docker.pkg.dev/project-53a59895-0ed0-4188-8c2/voting-image/result:hybrid
+          image: europe-west9-docker.pkg.dev/project-53a59895-0ed0-4188-8c2/voting-image/result:latest
           env:
             - name: DB_USER
               value: db_user

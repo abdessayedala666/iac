@@ -1,0 +1,28 @@
+# variables (again in every new terminal)
+cd ~/projects/project
+export PROJECT_ID=$(gcloud config get-value project)
+export REGION=europe-west9
+export ZONE=europe-west9-a
+export CLUSTER=voting-cluster
+export REGISTRY=$REGION-docker.pkg.dev/$PROJECT_ID/voting-image
+
+# create the registry
+gcloud artifacts repositories create voting-image --repository-format=docker --location=$REGION
+gcloud auth configure-docker $REGION-docker.pkg.dev
+
+# permission for the cluster nodes to pull the images
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+gcloud artifacts repositories add-iam-policy-binding voting-image \
+  --location=$REGION \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/artifactregistry.reader"
+
+# build and push the images
+docker compose build
+docker compose push
+
+# check
+gcloud artifacts docker images list $REGISTRY --include-tags
+
+# delete (after the demo)
+# gcloud artifacts repositories delete voting-image --location=$REGION
